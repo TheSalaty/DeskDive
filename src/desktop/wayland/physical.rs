@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 const INPUT: &str = "/dev/input";
 
-fn devices() -> io::Result<Vec<(PathBuf, RawDevice)>> {
+fn devices() -> io::Result<Vec<(PathBuf, RawDevice, InputSource)>> {
     let mut devices = vec![];
     let (mut keyboard, mut pointer) = (false, false);
     for entry in fs::read_dir(INPUT)? {
@@ -34,14 +34,10 @@ fn devices() -> io::Result<Vec<(PathBuf, RawDevice)>> {
         }
         // uinput can advertise a USB bus ID. Check the kernel device path too.
         let sys = fs::canonicalize(PathBuf::from("/sys/class/input").join(&name))?;
-        if sys.starts_with("/sys/devices/virtual/input") {
-            continue;
-        }
         // RawDevice::open tries write access first. Only request O_RDONLY.
         let device = RawDevice::try_from(fs::File::open(entry.path())?)?;
-        if device.input_id().bus_type() == BusType::BUS_VIRTUAL {
-            continue;
-        }
+        let virtual_device = sys.starts_with("/sys/devices/virtual/input")
+            || device.input_id().bus_type() == BusType::BUS_VIRTUAL;
         let Some(keys) = device.supported_keys() else {
             continue;
         };
@@ -50,10 +46,20 @@ fn devices() -> io::Result<Vec<(PathBuf, RawDevice)>> {
             || device
                 .supported_relative_axes()
                 .is_some_and(|axes| axes.contains(Rel::REL_X) && axes.contains(Rel::REL_Y));
-        if typing || pointing {
+        if virtual_device {
+            // Glide grabs the original mouse. Its name is only a routing hint:
+            // a spoofed virtual pointer can at most interrupt, never satisfy the probe.
+            if pointing
+                && device
+                    .name()
+                    .is_some_and(|n| n.starts_with("Glide virtual pointer ("))
+            {
+                devices.push((sys, device, InputSource::RemappedPointer));
+            }
+        } else if typing || pointing {
             keyboard |= typing;
             pointer |= pointing;
-            devices.push((sys, device));
+            devices.push((sys, device, InputSource::Physical));
         }
     }
     if !keyboard || !pointer {
@@ -147,6 +153,7 @@ impl Monitoring {
 
 struct Reader {
     path: PathBuf,
+    source: InputSource,
     events: EventStream,
     report: Report,
 }
@@ -171,13 +178,14 @@ impl Monitor {
 
     fn refresh(&mut self) -> io::Result<()> {
         let mut previous = std::mem::take(&mut self.readers);
-        for (path, device) in devices()? {
+        for (path, device, source) in devices()? {
             // Preserve queued input and partially read reports on unchanged devices.
             let reader = if let Some(i) = previous.iter().position(|r| r.path == path) {
                 previous.swap_remove(i)
             } else {
                 Reader {
                     path,
+                    source,
                     events: device.into_event_stream()?,
                     report: Report::default(),
                 }
@@ -216,12 +224,18 @@ impl Monitor {
                         continue;
                     }
                     let event = event?;
-                    if let Some(kind) = self.readers[i].report.push(event)? {
+                    let reader = &mut self.readers[i];
+                    let kind = if reader.source == InputSource::RemappedPointer {
+                        reader.report.push_pointer(event)?
+                    } else {
+                        reader.report.push(event)?
+                    };
+                    if let Some(kind) = kind {
                         // Preserve the gap between taps even when the owner was busy.
                         let now = Instant::now();
                         let age = event.timestamp().elapsed().unwrap_or_default();
                         return Ok(InputEvent {
-                            source: InputSource::Physical,
+                            source: reader.source,
                             at: now.checked_sub(age).unwrap_or(now),
                             kind,
                         });
@@ -239,6 +253,18 @@ struct Report {
 }
 
 impl Report {
+    fn push_pointer(&mut self, event: evdev::InputEvent) -> io::Result<Option<InputKind>> {
+        if let EventSummary::Key(_, code, _) = event.destructure()
+            && !matches!(
+                code,
+                KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE
+            )
+        {
+            return Ok(None);
+        }
+        self.push(event)
+    }
+
     fn push(&mut self, event: evdev::InputEvent) -> io::Result<Option<InputKind>> {
         let kind = match event.destructure() {
             EventSummary::Synchronization(_, Syn::SYN_DROPPED, _) => {
@@ -295,6 +321,28 @@ impl Report {
 mod tests {
     use super::*;
     use evdev::KeyEvent;
+
+    #[test]
+    fn remapped_pointers_can_interrupt_but_cannot_supply_keys() {
+        let mut report = Report::default();
+        for code in [KeyCode::KEY_ESC, KeyCode::KEY_A] {
+            assert_eq!(
+                report.push_pointer(KeyEvent::new(code, 1).into()).unwrap(),
+                None
+            );
+        }
+        let click = report
+            .push_pointer(KeyEvent::new(KeyCode::BTN_LEFT, 1).into())
+            .unwrap();
+        assert!(matches!(
+            click,
+            Some(InputKind::Button {
+                pressed: true,
+                on_overlay: false,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn only_escape_is_named_and_repeat_is_not_a_second_tap() {

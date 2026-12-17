@@ -26,7 +26,7 @@ DESKDIVE_WAYLAND_MONITOR=1 deskdive mcp --session wayland
 
 This is off by default. Linux evdev can see input in **other applications**, including password fields. DeskDive opens event devices read-only and passes on only generic key activity and Escape, pointer motion, buttons and scrolling. It does not record typed text or grab devices. Access to the `input` group grants broad privileges. Use a trusted local account and avoid running DeskDive as root.
 
-`doctor` checks read access. An input remapper that grabs a device exclusively can prevent delivery even when this check passes. DeskDive ignores virtual devices such as uinput replacements. Verify takeover with your actual keyboard and pointer before relying on it.
+`doctor` checks read access. An input remapper that grabs a device exclusively can prevent delivery even when this check passes. DeskDive also listens to Glide virtual pointers for interruption only. Their buttons, motion and scroll can pause work. They cannot supply keys, count as physical hardware or approve actions. Other virtual devices are ignored. Verify takeover with your actual keyboard and pointer before relying on it.
 
 A key press, click, scroll or movement above the controller's deadband can pause running work. Press Escape twice within 400 ms to stop. If a keyboard with Escape or a pointing device is unavailable at startup, observation can continue without monitoring. Restart after correcting permissions. Losing monitoring mid-session ends the session for safety. Monitoring alone cannot enable input injection or authorize Confirm.
 
