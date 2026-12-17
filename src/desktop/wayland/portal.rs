@@ -1,5 +1,6 @@
 //! One portal session per backend. Only selected monitor streams enter the layout.
 
+pub(super) mod input;
 mod pixels;
 mod stream;
 mod token;
@@ -13,11 +14,14 @@ use std::os::fd::OwnedFd;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(105);
 type Error = Box<dyn std::error::Error>;
-type Session = ashpd::desktop::Session<Screencast>;
+enum Session {
+    Observe(ashpd::desktop::Session<Screencast>),
+    Control(Arc<input::Remote>),
+}
 
-async fn request() -> Result<(Session, Vec<Stream>, OwnedFd), Error> {
-    let portal = Screencast::with_connection(zbus::Connection::session().await?).await?;
-    let session = portal.create_session(Default::default()).await?;
+async fn request(control: bool) -> Result<(Session, Vec<Stream>, OwnedFd), Error> {
+    let bus = zbus::Connection::session().await?;
+    let portal = Screencast::with_connection(bus.clone()).await?;
     let mut options = SelectSourcesOptions::default()
         .set_sources(SourceType::MONITOR)
         .set_multiple(true);
@@ -28,6 +32,12 @@ async fn request() -> Result<(Session, Vec<Stream>, OwnedFd), Error> {
     {
         options = options.set_cursor_mode(CursorMode::EMBEDDED);
     }
+    if control {
+        // Never reuse a screen-only restore token for control, or persist input access.
+        let (remote, streams, fd) = input::Remote::request(bus, &portal, options).await?;
+        return Ok((Session::Control(Arc::new(remote)), streams, fd));
+    }
+    let session = portal.create_session(Default::default()).await?;
     let path = token::path().filter(|_| portal.version() >= 4);
     if let Some(path) = &path {
         let saved = std::fs::read_to_string(path).ok();
@@ -61,28 +71,42 @@ async fn request() -> Result<(Session, Vec<Stream>, OwnedFd), Error> {
     let fd = portal
         .open_pipe_wire_remote(&session, Default::default())
         .await?;
-    Ok((session, streams.to_vec(), fd))
+    Ok((Session::Observe(session), streams.to_vec(), fd))
 }
 
-pub(super) struct Capture(HashMap<String, stream::Receiver>);
+pub(super) struct Capture {
+    feeds: HashMap<String, stream::Receiver>,
+    input: Option<input::Sender>,
+}
 
-type Feeds = (Vec<Stream>, Vec<stream::Receiver>);
+type Feeds = (Vec<Stream>, Vec<stream::Receiver>, Option<input::Sender>);
 
-fn worker(ready: &mpsc::Sender<Result<Feeds, String>>) -> Result<(), Error> {
+fn worker(control: bool, ready: &mpsc::Sender<Result<Feeds, String>>) -> Result<(), Error> {
     // The synchronous backend may be opened from within a Tokio runtime.
     // Keep the session bus alive while PipeWire dispatches on this thread.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let (session, sources, fd) =
-        rt.block_on(async { tokio::time::timeout(Duration::from_secs(90), request()).await })??;
+    let (session, sources, fd) = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(90), request(control)).await
+    })??;
     let nodes = sources.iter().map(Stream::pipe_wire_node_id).collect();
+    let input = match &session {
+        Session::Observe(_) => None,
+        Session::Control(remote) => Some(remote.listen(&rt)),
+    };
     let result = stream::run(fd, nodes, |frames| {
-        ready.send(Ok((sources, frames))).is_ok()
+        ready.send(Ok((sources, frames, input))).is_ok()
     });
     rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            match session {
+                Session::Observe(session) => session.close().await,
+                Session::Control(remote) => remote.session.close().await,
+            }
+        })
+        .await;
     });
     result
 }
@@ -92,18 +116,32 @@ fn unavailable(reason: impl std::fmt::Display) -> DesktopError {
 }
 
 pub(super) fn open() -> Result<WaylandDesktop, DesktopError> {
+    // Keep normal sessions observation-only until a local HUD can stop input
+    // and protect physical confirmation. Only the live test requests control.
+    open_session(false)
+}
+
+fn open_session(control: bool) -> Result<WaylandDesktop, DesktopError> {
+    if control
+        && (std::env::var("DESKDIVE_WAYLAND_INPUT").as_deref() != Ok("1")
+            || !matches!(monitoring_status(), Some(Ok(()))))
+    {
+        return Err(unavailable(
+            "control requires explicit input and working monitoring",
+        ));
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("deskdive-portal".into())
         .spawn(move || {
-            if let Err(e) = worker(&tx)
+            if let Err(e) = worker(control, &tx)
                 && tx.send(Err(e.to_string())).is_err()
             {
                 tracing::warn!("ScreenCast stream ended: {e}");
             }
         })
         .map_err(unavailable)?;
-    let (sources, frames) = rx
+    let (sources, frames, input) = rx
         .recv_timeout(TIMEOUT)
         .map_err(unavailable)?
         .map_err(unavailable)?;
@@ -124,7 +162,7 @@ pub(super) fn open() -> Result<WaylandDesktop, DesktopError> {
         core: Arc::default(),
         monitors: Arc::new(Mutex::new(place_monitors(facts)?)),
         capture: Arc::new(Mutex::new(CaptureTool::Portal)),
-        portal: Some(Arc::new(Capture(feeds))),
+        portal: Some(Arc::new(Capture { feeds, input })),
     })
 }
 
@@ -152,7 +190,7 @@ impl Capture {
         let targets = capture_targets(monitors, bounds)?;
         let mut canvas = blank_canvas(bounds)?;
         for monitor in targets {
-            let frame = latest(&self.0[&monitor.info.id])?;
+            let frame = latest(&self.feeds[&monitor.info.id])?;
             let rect = monitor.info.bounds;
             if frame.dimensions() != (rect.width, rect.height) {
                 return Err(unavailable("monitor size changed; restart capture"));
@@ -191,6 +229,43 @@ fn fact(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requests desktop control and moves the pointer once on a real Wayland session"]
+    async fn live_remote_desktop_pointer() {
+        use futures::StreamExt;
+        let desktop = open_session(true).unwrap();
+        let mut events = desktop.input_events();
+        assert!(desktop.caps().physical_input_monitoring);
+        assert!(!desktop.caps().input_injection);
+        let observation = desktop.observe(Default::default()).await.unwrap();
+        let [monitor] = observation.monitors.as_slice() else {
+            panic!("share exactly one monitor");
+        };
+        eprintln!("Move the mouse, then tap Escape to test motion on this monitor");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut moved = false;
+            while let Some(event) = events.next().await {
+                let event = event.unwrap();
+                match event.kind {
+                    InputKind::Motion { dx, dy } if dx.hypot(dy) > 6. => moved = true,
+                    InputKind::Key { key, pressed: true }
+                        if moved && event.source == InputSource::Physical && key == "Escape" =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("monitoring ended");
+        })
+        .await
+        .expect("no physical takeover signals");
+        let (x, y) = NormPoint { x: 0.5, y: 0.5 }
+            .to_pixel(monitor.bounds)
+            .unwrap();
+        desktop.move_to(x, y).unwrap();
+    }
+
     #[test]
     fn places_fractional_streams_from_logical_positions_and_pixel_dimensions() {
         let monitors = place_monitors(vec![
@@ -220,7 +295,10 @@ mod tests {
         ])
         .unwrap();
         let (tx, rx) = tokio::sync::watch::channel(None);
-        let capture = Capture(HashMap::from([("portal-8".into(), rx)]));
+        let capture = Capture {
+            feeds: HashMap::from([("portal-8".into(), rx)]),
+            input: None,
+        };
         let bounds = monitors[0].info.bounds;
         for color in [[1, 2, 3, 255], [3, 2, 1, 255]] {
             let frame = RgbaImage::from_pixel(1, 1, image::Rgba(color));

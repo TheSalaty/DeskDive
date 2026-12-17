@@ -60,3 +60,16 @@ deskdive run --session wayland
 Choose the monitors to share in the system dialog. The diagnostic opens a real stream and reports pixel dimensions and scale for each shared monitor. It can take up to 90 seconds to grant access. Capture uses the latest CPU-readable PipeWire frames. DMA-BUF-only streams are unsupported. Restart DeskDive after changing the display layout or stopping sharing.
 
 On portals supporting persistent grants, DeskDive saves the returned restore token with mode `0600` in `$XDG_STATE_HOME/deskdive/portal-token` (default `~/.local/state/deskdive/portal-token`). Later runs can reuse the selection without a dialog. Delete this file to choose again. Revoke access in the desktop's sharing controls. The portal grants screen observation only. Input injection and the native HUD remain unavailable.
+
+### Testing the RemoteDesktop transport
+
+On portal sessions, `doctor` checks whether the compositor advertises keyboard and pointer support without requesting control. Normal DeskDive sessions stay observation-only, even with both flags set, until the local HUD can stop input and protect physical confirmation.
+
+For a manual integration test, use a test desktop with no drag in progress. This requests a fresh, temporary control grant and moves the pointer once. It does not click or type.
+
+```sh
+DESKDIVE_WAYLAND_MONITOR=1 DESKDIVE_WAYLAND_INPUT=1 \
+  cargo test --locked --features wayland --lib live_remote_desktop_pointer -- --ignored --nocapture
+```
+
+Share one monitor and allow keyboard and pointer access. Move the mouse, then tap Escape once when prompted. The pointer should move to the center of the selected monitor. The test accepts motion forwarded by Glide and requires Escape from a physical keyboard. Closing the test ends the grant. It never uses or replaces the ScreenCast restore token.

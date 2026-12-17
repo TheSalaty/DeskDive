@@ -246,6 +246,32 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             "",
         );
     }
+    #[cfg(feature = "wayland")]
+    if via == deskdive::desktop::wayland::CaptureTool::Portal.name() {
+        use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+        let devices = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            RemoteDesktop::new().await?.available_device_types().await
+        })
+        .await;
+        let available = matches!(devices, Ok(Ok(types)) if types.contains(DeviceType::KEYBOARD | DeviceType::POINTER));
+        report.check(
+            "RemoteDesktop portal",
+            available,
+            if available {
+                "keyboard and pointer advertised (no control requested)"
+            } else {
+                "keyboard and pointer unavailable"
+            },
+            "check the RemoteDesktop portal implementation for your compositor",
+        );
+        report.check(
+            "Input injection",
+            false,
+            "disabled pending local HUD Stop and physical Confirm support",
+            "use observation-only mode",
+        );
+        return Ok(());
+    }
     report.check(
         "Input injection",
         false,

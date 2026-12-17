@@ -96,8 +96,8 @@ pub(super) struct Monitoring(OnceLock<Arc<AtomicBool>>);
 
 impl Monitoring {
     #[cfg(test)]
-    pub(super) fn disabled() -> Self {
-        Self(OnceLock::from(Arc::default()))
+    pub(super) fn for_test(available: bool) -> Self {
+        Self(OnceLock::from(Arc::new(AtomicBool::new(available))))
     }
 
     pub(super) fn available(&self) -> bool {

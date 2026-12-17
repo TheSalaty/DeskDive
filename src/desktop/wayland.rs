@@ -5,6 +5,7 @@
 //! No global input capabilities are assumed in a Wayland session.
 
 mod portal;
+use portal::input::{self, Command as Notification};
 
 mod physical;
 pub use physical::monitoring_status;
@@ -1205,6 +1206,24 @@ fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
 }
 
 impl WaylandDesktop {
+    fn control_portal(&self) -> Result<&portal::Capture, DesktopError> {
+        self.portal
+            .as_deref()
+            .filter(|p| p.has_input())
+            .ok_or_else(unavailable)
+    }
+
+    fn notify(&self, event: Notification) -> Result<(), DesktopError> {
+        let portal = self.control_portal()?;
+        if !event.is_release() {
+            if !self.core.monitoring.available() {
+                return Err(unavailable());
+            }
+            portal.check_layout(&self.monitors.lock().unwrap())?;
+        }
+        portal.send(event)
+    }
+
     pub fn new() -> Result<Self, DesktopError> {
         let detected = CaptureTool::detect();
         if detected == CaptureTool::Portal {
@@ -1373,20 +1392,31 @@ impl Driver for WaylandDesktop {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        self.control_portal()?;
+        let event = input::motion(&self.monitors.lock().unwrap(), x, y)?;
+        self.notify(event)
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, down: bool) -> Result<(), DesktopError> {
+        self.notify(Notification::Button(button, down))
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.notify(Notification::Scroll(delta))
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, down: bool) -> Result<(), DesktopError> {
+        self.control_portal()?;
+        let sym = super::x11::keyboard::symbol(key)
+            .ok_or_else(|| DesktopError::InvalidInput("unknown keysym".into()))?;
+        self.notify(Notification::Key(sym as i32, down))
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        self.control_portal()?;
+        super::driver::type_chars(text, |ch| {
+            let sym = super::x11::keyboard::char_symbol(ch) as i32;
+            self.notify(Notification::Key(sym, true))?;
+            self.notify(Notification::Key(sym, false))
+        })
+        .await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         self.core.monitoring.subscribe()
@@ -1419,7 +1449,7 @@ mod tests {
         WaylandDesktop {
             core: Arc::new(WaylandCore {
                 desktop: DesktopCore::default(),
-                monitoring: physical::Monitoring::disabled(),
+                monitoring: physical::Monitoring::for_test(false),
             }),
             monitors: Arc::new(Mutex::new(vec![WaylandMonitor {
                 info: MonitorInfo {
