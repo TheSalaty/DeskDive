@@ -1,0 +1,6 @@
+{
+  "uuid": "deskdive-control@local",
+  "name": "DeskDive Control",
+  "description": "Local stop and review bar for one temporary DeskDive remote desktop grant",
+  "shell-version": ["51"]
+}
