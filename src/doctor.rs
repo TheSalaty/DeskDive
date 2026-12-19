@@ -224,8 +224,9 @@ fn remote_desktop_reports_devices_without_inferring_a_grant() {
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    let input = "native Wayland is capture-only. Guide cannot click or type";
     #[cfg(feature = "wayland")]
-    {
+    let input = {
         use deskdive::desktop::wayland::CaptureTool;
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
@@ -243,7 +244,8 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             detail,
             "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
         );
-        if CaptureTool::detect() == CaptureTool::KWin {
+        let tool = CaptureTool::detect();
+        if tool == CaptureTool::KWin {
             let registration = deskdive::desktop::kwin::inspect_current();
             report.check(
                 "KWin desktop entry",
@@ -252,23 +254,19 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
                 registration.fix.unwrap_or_default(),
             );
         }
-    }
-    let detail = "native Wayland is capture-only. Guide cannot click or type";
-    #[cfg(feature = "wayland")]
-    let detail = if deskdive::desktop::wayland::CaptureTool::detect()
-        == deskdive::desktop::wayland::CaptureTool::Portal
-    {
-        format!(
-            "{detail}. RemoteDesktop: {} (no control requested)",
-            remote_desktop_detail(remote_desktop_devices().await)
-        )
-    } else {
-        detail.to_owned()
+        if tool == CaptureTool::Portal {
+            format!(
+                "{input}. RemoteDesktop: {} (no control requested)",
+                remote_desktop_detail(remote_desktop_devices().await)
+            )
+        } else {
+            input.to_owned()
+        }
     };
     report.check(
         "Input injection",
         false,
-        detail,
+        input,
         "use --session x11 to drive XWayland windows only",
     );
     let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
