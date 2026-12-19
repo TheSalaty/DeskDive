@@ -38,14 +38,11 @@ pub(super) fn save(path: &Path, token: &str) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    if let Err(err) = file
-        .write_all(token.as_bytes())
+    file.write_all(token.as_bytes())
         .and_then(|_| std::fs::rename(&tmp, path))
-    {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err);
-    }
-    Ok(())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(tmp);
+        })
 }
 
 #[cfg(test)]
