@@ -30,6 +30,8 @@ deskdive mcp --print-config --session wayland   # keep --session in the printed 
 | **GNOME Shell** | `xdg-desktop-portal` ScreenCast (`266.5 ms` median nested) | No `wlr-layer-shell` on GNOME | Overlay unavailable; `doctor` and `self-check` report it explicitly |
 | **Hyprland (wlroots)** | `grim` | `wlr-layer-shell` | Nested container test lacked a usable output; real-GPU reports and PRs welcome |
 
+On the ScreenCast portal path, `deskdive doctor --session wayland` also reports which keyboard and pointer devices the RemoteDesktop portal advertises. This is a read-only property query. The monitor selection dialog is for screen sharing only. Device availability does not grant control. Input injection remains disabled even when the compositor advertises both devices.
+
 ## KDE Plasma registration
 
 Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
@@ -39,5 +41,3 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 Because current Wayland pointer backends do not expose physical input origin, `Confirm` and ACP permission cards return `Unavailable` on native Wayland (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation.
 
 Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.
-
-On the ScreenCast portal path, `deskdive doctor --session wayland` also reports which keyboard and pointer devices the RemoteDesktop portal advertises. This is a read-only property query. The monitor selection dialog is for screen sharing only. Device availability does not grant control. Input injection remains disabled even when the compositor advertises both devices.
