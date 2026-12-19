@@ -2,7 +2,7 @@
 pub mod support;
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -10,8 +10,9 @@ use deskdive::{
     audio::{AudioBackend, AudioError, Pcm},
     control::*,
     desktop::{
-        Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, InputKind,
-        InputSource, MouseButton, NormPoint, Observation, PointerState, Primitive, Receipt, Rect,
+        Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, FocusCandidate,
+        InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation, PointerState,
+        Primitive, Receipt, Rect, WindowInfo,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
@@ -6253,4 +6254,482 @@ async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
     ));
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     control.stop().await.unwrap();
+}
+
+struct FocusDesktopWrapper {
+    inner: Arc<FakeDesktop>,
+    focused_ids: Mutex<Vec<String>>,
+    /// When set, `focus_window_by_id` switches active_window to this value instead of the requested candidate.
+    post_focus_override: Mutex<Option<WindowInfo>>,
+    /// When set, `list_windows` returns this operational error instead of delegating.
+    list_error: Mutex<Option<String>>,
+    /// When set, `list_windows` shifts `active_window` to this value once during enumeration.
+    on_list_windows_active: Mutex<Option<WindowInfo>>,
+}
+
+impl FocusDesktopWrapper {
+    fn new(inner: Arc<FakeDesktop>) -> Self {
+        Self {
+            inner,
+            focused_ids: Mutex::new(Vec::new()),
+            post_focus_override: Mutex::new(None),
+            list_error: Mutex::new(None),
+            on_list_windows_active: Mutex::new(None),
+        }
+    }
+}
+
+impl DesktopBackend for FocusDesktopWrapper {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.inner.observe(request)
+    }
+
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.inner.apply(id, primitive, token)
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        self.inner.events()
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.inner.release_all_inputs()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+        if let Some(message) = self.list_error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(DesktopError::Backend(message)) });
+        }
+        if let Some(next_active) = self.on_list_windows_active.lock().unwrap().take() {
+            self.inner.set_active_window(Some(next_active));
+        }
+        self.inner.list_windows()
+    }
+
+    fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            self.focused_ids.lock().unwrap().push(id.clone());
+            if let Some(overridden) = self.post_focus_override.lock().unwrap().clone() {
+                self.inner.set_active_window(Some(overridden));
+                return Ok(true);
+            }
+            self.inner.focus_window_by_id(&id).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn focus_window_reports_ambiguity_even_when_one_matching_window_is_active() {
+    let io = Arc::new(Harness::default());
+    let fake = Arc::new(FakeDesktop::new());
+    fake.set_windows(Some(vec![
+        FocusCandidate {
+            id: "0x10".into(),
+            title: "Doc A - Editor".into(),
+            app: Some("editor.exe".into()),
+            class: Some("Editor".into()),
+        },
+        FocusCandidate {
+            id: "0x20".into(),
+            title: "Doc B - Editor".into(),
+            app: Some("editor.exe".into()),
+            class: Some("Editor".into()),
+        },
+    ]));
+    // Active window's app matches the request ("Editor") verbatim so the old
+    // native::focused shortcut would have returned Confirmed before ranking.
+    fake.set_active_window(Some(WindowInfo {
+        id: "0x10".into(),
+        title: "Doc A - Editor".into(),
+        app: Some("Editor".into()),
+        editable: None,
+        bounds: None,
+    }));
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = submit(&control, semantic("focus_window", "Editor"))
+        .await
+        .unwrap();
+    match result {
+        ResultMsg::Failed(reason) => {
+            assert!(reason.contains("\"Doc A - Editor\" (id: 0x10)"), "{reason}");
+            assert!(reason.contains("\"Doc B - Editor\" (id: 0x20)"), "{reason}");
+        }
+        other => panic!("expected ResultMsg::Failed for ambiguous active window, got {other:?}"),
+    }
+    assert!(desktop.focused_ids.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn focus_window_prefers_higher_tier_window_over_active_app_match_and_verifies_exact_id() {
+    let io = Arc::new(Harness::default());
+    let fake = Arc::new(FakeDesktop::new());
+    fake.set_windows(Some(vec![
+        FocusCandidate {
+            id: "0x10".into(),
+            title: "Draft".into(),
+            app: Some("editor.exe".into()),
+            class: Some("Editor".into()),
+        },
+        FocusCandidate {
+            id: "0x20".into(),
+            title: "Editor".into(),
+            app: Some("notepad.exe".into()),
+            class: Some("Notepad".into()),
+        },
+    ]));
+    // Active window's app matches the request ("Editor") verbatim so the old
+    // native::focused shortcut would have confirmed 0x10 instead of ranking 0x20.
+    fake.set_active_window(Some(WindowInfo {
+        id: "0x10".into(),
+        title: "Draft".into(),
+        app: Some("Editor".into()),
+        editable: None,
+        bounds: None,
+    }));
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = submit(&control, semantic("focus_window", "Editor"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Confirmed { .. },
+            ..
+        })
+    ));
+    assert_eq!(*desktop.focused_ids.lock().unwrap(), ["0x20"]);
+}
+
+#[tokio::test]
+async fn focus_window_refreshes_stale_cached_observation_before_already_focused_shortcut() {
+    let io = Arc::new(Harness::default());
+    let fake = Arc::new(FakeDesktop::new());
+    fake.set_windows(Some(vec![
+        FocusCandidate {
+            id: "0x10".into(),
+            title: "Window A".into(),
+            app: Some("app_a.exe".into()),
+            class: Some("ClassA".into()),
+        },
+        FocusCandidate {
+            id: "0x20".into(),
+            title: "Window B".into(),
+            app: Some("app_b.exe".into()),
+            class: Some("ClassB".into()),
+        },
+    ]));
+    let desktop_bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    fake.set_active_window(Some(WindowInfo {
+        id: "0x10".into(),
+        title: "Window A".into(),
+        app: Some("ClassA".into()),
+        editable: None,
+        bounds: Some(desktop_bounds),
+    }));
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake.clone()));
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Populate Work's cached observation with Window A active.
+    control.observe(CaptureRequest::default()).await.unwrap();
+
+    // Repeat an external B -> A refocus four times with unchanged pixels.
+    // Each call must refresh the stale cached baseline, activate 0x10, and
+    // compare the refreshed pre-activation observation (0x20) against post-
+    // activation (0x10) so ProgressGuard never falsely pauses after 3 tries.
+    for attempt in 0..4 {
+        fake.set_active_window(Some(WindowInfo {
+            id: "0x20".into(),
+            title: "Window B".into(),
+            app: Some("ClassB".into()),
+            editable: None,
+            bounds: Some(desktop_bounds),
+        }));
+
+        let result = submit(&control, semantic("focus_window", "Window A"))
+            .await
+            .unwrap_or_else(|err| panic!("attempt {attempt} failed unexpectedly: {err:?}"));
+        assert!(
+            matches!(
+                result,
+                ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Confirmed { .. },
+                    ..
+                })
+            ),
+            "attempt {attempt}: expected Confirmed, got {result:?}"
+        );
+        assert_eq!(
+            control.status().await.unwrap().state,
+            SessionState::Ready,
+            "attempt {attempt}: repeated B -> A refocus must not trip no-progress pause"
+        );
+    }
+
+    assert_eq!(
+        *desktop.focused_ids.lock().unwrap(),
+        ["0x10", "0x10", "0x10", "0x10"]
+    );
+    let observed_ids: Vec<String> = fake
+        .observations()
+        .into_iter()
+        .filter_map(|obs| obs.active_window.map(|w| w.id))
+        .collect();
+    assert_eq!(
+        observed_ids,
+        [
+            "0x10", "0x20", "0x10", "0x20", "0x10", "0x20", "0x10", "0x20", "0x10"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn focus_window_contradicts_when_post_activation_focus_lands_on_wrong_window_id() {
+    for wrong_window in [
+        WindowInfo {
+            id: "0x10".into(),
+            title: "Editor tips".into(),
+            app: Some("Chrome_WidgetWin_1".into()),
+            editable: None,
+            bounds: None,
+        },
+        WindowInfo {
+            id: "0x30".into(),
+            title: "Editor".into(),
+            app: Some("EditorWindow".into()),
+            editable: None,
+            bounds: None,
+        },
+    ] {
+        let io = Arc::new(Harness::default());
+        let fake = Arc::new(FakeDesktop::new());
+        fake.set_windows(Some(vec![
+            FocusCandidate {
+                id: "0x10".into(),
+                title: "Editor tips".into(),
+                app: Some("chrome.exe".into()),
+                class: Some("Chrome_WidgetWin_1".into()),
+            },
+            FocusCandidate {
+                id: "0x20".into(),
+                title: "Editor".into(),
+                app: Some("editor.exe".into()),
+                class: Some("EditorWindow".into()),
+            },
+        ]));
+        fake.set_active_window(Some(WindowInfo {
+            id: "0x10".into(),
+            title: "Editor tips".into(),
+            app: Some("Chrome_WidgetWin_1".into()),
+            editable: None,
+            bounds: None,
+        }));
+        let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+        *desktop.post_focus_override.lock().unwrap() = Some(wrong_window);
+        let control = start_control(
+            config(),
+            desktop.clone(),
+            io.clone(),
+            Some(io.clone()),
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+
+        let result = submit(&control, semantic("focus_window", "Editor"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Contradicted { .. },
+                    ..
+                })
+            ),
+            "wrong window ID must contradict verification, got {result:?}"
+        );
+        assert_eq!(*desktop.focused_ids.lock().unwrap(), ["0x20"]);
+    }
+}
+
+#[tokio::test]
+async fn focus_window_propagates_enumeration_errors_without_falling_back() {
+    let io = Arc::new(Harness::default());
+    let fake = Arc::new(FakeDesktop::new());
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+    *desktop.list_error.lock().unwrap() =
+        Some("X11 window list (_NET_CLIENT_LIST) is unavailable".into());
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let err = submit(&control, semantic("focus_window", "Editor"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ControlError::Desktop(DesktopError::Backend(ref msg))
+                if msg.contains("_NET_CLIENT_LIST")
+        ),
+        "expected enumeration error to propagate without fallback, got {err:?}"
+    );
+    assert!(desktop.focused_ids.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
+    let io = Arc::new(Harness::default());
+    let fake = Arc::new(FakeDesktop::new());
+    fake.set_windows(Some(vec![
+        FocusCandidate {
+            id: "0x10".into(),
+            title: "Window A".into(),
+            app: Some("app_a.exe".into()),
+            class: Some("ClassA".into()),
+        },
+        FocusCandidate {
+            id: "0x20".into(),
+            title: "Window B".into(),
+            app: Some("app_b.exe".into()),
+            class: Some("ClassB".into()),
+        },
+    ]));
+    fake.set_active_window(Some(WindowInfo {
+        id: "0x10".into(),
+        title: "Window A".into(),
+        app: Some("ClassA".into()),
+        editable: None,
+        bounds: None,
+    }));
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake.clone()));
+    // Shift foreground focus externally while list_windows() is running, with
+    // no prior cached observation (`work.last` starts as None).
+    *desktop.on_list_windows_active.lock().unwrap() = Some(WindowInfo {
+        id: "0x20".into(),
+        title: "Window B".into(),
+        app: Some("ClassB".into()),
+        editable: None,
+        bounds: None,
+    });
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = submit(&control, semantic("focus_window", "Window A"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Confirmed { .. },
+            ..
+        })
+    ));
+    // Must re-capture after list_windows() (observing 0x20) and activate 0x10
+    // rather than returning a false "Window already focused".
+    assert_eq!(*desktop.focused_ids.lock().unwrap(), ["0x10"]);
+    let observed_ids: Vec<String> = fake
+        .observations()
+        .into_iter()
+        .filter_map(|obs| obs.active_window.map(|w| w.id))
+        .collect();
+    assert_eq!(observed_ids, ["0x10", "0x20", "0x10"]);
 }
