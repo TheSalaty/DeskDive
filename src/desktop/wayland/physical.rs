@@ -120,12 +120,27 @@ impl Monitoring {
         {
             return Box::pin(stream::pending());
         }
-        let monitor = match Monitor::open() {
+        self.opened(Monitor::open())
+    }
+
+    fn opened(
+        &self,
+        result: io::Result<Monitor>,
+    ) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        let monitor = match result {
             Ok(monitor) => monitor,
             Err(error) => {
-                self.0
+                // Headless callers can subscribe before the first capability probe.
+                // Initial unavailability leaves capture usable. Losing a monitor
+                // already advertised to the owner must pause work.
+                if !self
+                    .0
                     .get_or_init(Arc::default)
-                    .store(false, Ordering::Relaxed);
+                    .swap(false, Ordering::Relaxed)
+                {
+                    tracing::warn!("Wayland physical monitoring unavailable: {error}");
+                    return Box::pin(stream::pending());
+                }
                 return Box::pin(stream::once(async move {
                     Err(DesktopError::Unavailable(format!(
                         "Wayland physical monitoring unavailable: {error}"
@@ -325,6 +340,22 @@ impl Report {
 mod tests {
     use super::*;
     use evdev::KeyEvent;
+
+    #[test]
+    fn unavailable_at_startup_preserves_capture_but_loss_is_reported() {
+        use futures::FutureExt;
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let initial = Monitoring::default();
+        assert!(initial.opened(denied()).next().now_or_never().is_none());
+        assert!(!initial.available());
+
+        let healthy = Monitoring(OnceLock::from(Arc::new(AtomicBool::new(true))));
+        assert!(matches!(
+            healthy.opened(denied()).next().now_or_never(),
+            Some(Some(Err(_)))
+        ));
+        assert!(!healthy.available());
+    }
 
     #[test]
     fn remapped_pointers_can_interrupt_but_cannot_supply_keys() {
