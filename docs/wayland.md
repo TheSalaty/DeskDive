@@ -39,3 +39,5 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 Because current Wayland pointer backends do not expose physical input origin, `Confirm` and ACP permission cards return `Unavailable` on native Wayland (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation.
 
 Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.
+
+On the ScreenCast portal path, `deskdive doctor --session wayland` also reports which keyboard and pointer devices the RemoteDesktop portal advertises. This is a read-only property query. The monitor selection dialog is for screen sharing only. Device availability does not grant control. Input injection remains disabled even when the compositor advertises both devices.
